@@ -160,19 +160,27 @@ def blob_reason(git: Git, path: str, mode: str, blob: str) -> str | None:
 
 def unpushed_held_back(git: Git) -> list[dict]:
     """Files in commits on HEAD that are on no remote (pushing HEAD publishes them) that
-    must never be pushed: secret-looking or too large, in any of those commits."""
-    listing = git("log", "--root", "--raw", "--no-renames", "--no-abbrev", "-z", "--format=",
-                  "HEAD", "--not", "--remotes")  # fmt: skip
+    must never be pushed: secret-looking or too large, in any of those commits.
+
+    git log shows no diff for a merge commit unless asked; --diff-merges=combined (git
+    2.31+) lists each file a merge leaves different from all its parents: the versions
+    only the merge commit adds. Any other version comes from a parent, checked in turn."""
+    listing = git("log", "--root", "--raw", "--diff-merges=combined", "--no-renames",
+                  "--no-abbrev", "-z", "--format=", "HEAD", "--not", "--remotes")  # fmt: skip
     if not listing.ok:
         return [{"path": "HEAD", "reason": f"commits not checked: {listing.last_line()}"}]
     found: dict[str, str] = {}
     fields = iter(listing.out.split("\0"))
-    for meta in fields:  # ":<old mode> <new mode> <old blob> <new blob> <status>", then path
-        parts = meta.strip().split(" ")
-        if len(parts) != 5 or not parts[0].startswith(":"):
+    for field in fields:  # ":<old mode> <new mode> <old blob> <new blob> <status>", then path;
+        # a merge has one colon, old mode and old blob per parent ("::m1 m2 m b1 b2 b SS").
+        meta = field.strip()
+        parents = len(meta) - len(meta.lstrip(":"))
+        parts = meta[parents:].split(" ")
+        if not parents or len(parts) != 2 * parents + 3:
             continue
         path = next(fields, "")
-        if path not in found and (reason := blob_reason(git, path, parts[1], parts[3])):
+        mode, blob = parts[parents], parts[2 * parents + 1]
+        if path not in found and (reason := blob_reason(git, path, mode, blob)):
             found[path] = reason
     return [{"path": path, "reason": f"{reason} (in a commit on no remote)"}
             for path, reason in sorted(found.items())]  # fmt: skip

@@ -196,6 +196,41 @@ def test_secrets_in_commits_on_no_remote_are_never_pushed(origin, clone):
     assert_safe(runner)
 
 
+def test_secrets_added_in_a_merge_commit_are_never_pushed(origin, clone):
+    """git log shows no diff for a merge commit unless asked: a file that only the merge
+    commit adds is checked too."""
+    git(clone, "switch", "-q", "-c", "side")
+    commit(clone, "s.txt", "side\n")
+    git(clone, "switch", "-q", "-c", "experiment", "main")  # local only: it would be pushed
+    commit(clone, "e.txt", "experiment\n")
+    git(clone, "merge", "-q", "--no-ff", "--no-commit", "side")
+    (clone / ".env").write_text("API_KEY=x\n")
+    git(clone, "add", ".env")
+    git(clone, "commit", "-q", "-m", "merge side")
+    (clone / "notes.txt").write_text("uncommitted\n")
+
+    result, runner = apply(clone)
+
+    assert [h["path"] for h in result["held_back"]] == [".env"], result["actions"]
+    assert result["status"] == "held-back" and "not pushed" in result["note"]
+    assert remote_head(origin, "experiment") is None
+    assert "push" not in runner.git_subcommands() and runner.git_sync_calls() == []
+
+
+def test_files_a_merge_brings_in_from_a_remote_are_not_checked_again(origin, clone):
+    origin.advance("fixture.db", "public test data\n")  # already on GitHub
+    git(clone, "switch", "-q", "-c", "experiment")
+    commit(clone, "e.txt", "experiment\n")
+    git(clone, "fetch", "-q")
+    git(clone, "merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    (clone / "notes.txt").write_text("work\n")
+
+    result, _ = apply(clone)
+
+    assert result["status"] == "updated" and result["held_back"] == [], result["actions"]
+    assert remote_head(origin, "experiment") == head(clone)
+
+
 def test_secrets_in_local_default_branch_commits_do_not_leave_on_a_wip_branch(origin, clone):
     commit(clone, "deploy.cfg", "token = " + fake_token() + "\n")
     (clone / "notes.txt").write_text("uncommitted\n")
