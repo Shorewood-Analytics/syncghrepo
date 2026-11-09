@@ -87,7 +87,9 @@ it and reports what happened:
      --workspace`, `npm install --package-lock-only --ignore-scripts`, `pnpm install
      --lockfile-only --ignore-scripts`, `bundle lock`); `go.sum` takes the union.
 
-   If they are all trivial, it reruns git-sync to push. Otherwise it runs
+   If they are all trivial, it reruns git-sync to push, after the same secret check
+   (files may have appeared meanwhile; a hit leaves the rebased branch unpushed and
+   holds the clone back). Otherwise it runs
    `git rebase --abort`: the branch is back exactly as it was (with git-sync's WIP
    commit), the backup ref is kept, and the conflict is reported.
 7. **Forks** get `gh repo sync owner/name` first (fast-forward only).

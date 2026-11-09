@@ -444,6 +444,52 @@ def test_trivial_conflicts_are_resolved_then_pushed(origin, clone):
     assert_safe(runner)
 
 
+@pytest.mark.parametrize("meanwhile", ["secrets", "merge"])
+def test_git_sync_rerun_gets_the_same_last_look(origin, clone, meanwhile):
+    """After the auto-resolved rebase, git-sync runs again: it commits (git add -A) and
+    pushes. Files written during git-sync's fetch and rebase or the lockfile
+    regeneration, or a merge someone started, stop it like before the first run."""
+    commit(clone, "uv.lock", "lock base\n")
+    git(clone, "push", "-q", "origin", "main")
+    git(clone, "branch", "other")
+    git(clone, "switch", "-q", "other")
+    commit(clone, "o.txt", "other\n")
+    git(clone, "switch", "-q", "main")
+    diverge(origin, clone, {"uv.lock": "lock upstream\n"}, {"uv.lock": "lock mine\n"})
+    (clone / "notes.txt").write_text("work\n")  # committed by git-sync's first run
+    remote_before = remote_head(origin, "feat")
+
+    def uv_lock(cmd, cwd):
+        (clone / "uv.lock").write_text("lock regenerated\n")
+        if meanwhile == "secrets":  # e.g. a dev server or agent writing in the clone
+            (clone / ".env").write_text("API_KEY=x\n")
+            (clone / "app.db").write_text("data\n")
+        return Result(0)
+
+    class MergeStartsAfterTheRebase(FakeRunner):  # someone starts one as it finishes
+        def __call__(self, cmd, cwd=None, env=None):
+            result = super().__call__(cmd, cwd, env)
+            if meanwhile == "merge" and cmd[0] == "git" and cmd[-2:] == ["rebase", "--continue"]:
+                git(clone, "merge", "-q", "--no-ff", "--no-commit", "other")
+            return result
+
+    result, runner = apply(clone, MergeStartsAfterTheRebase(tools={("uv", "lock"): uv_lock}))
+
+    assert len(runner.git_sync_calls()) == 2, result["actions"]  # check, sync; no rerun
+    assert remote_head(origin, "feat") == remote_before  # nothing pushed
+    assert git(clone, "merge-base", "--is-ancestor", "origin/feat", "HEAD") == ""  # rebased
+    assert result["saved"]["files"] == ["notes.txt"]
+    assert result["saved"]["commit"] == git(clone, "rev-parse", "--short", "HEAD")
+    if meanwhile == "secrets":
+        assert result["status"] == "held-back" and "not pushed" in result["note"]
+        assert {h["path"] for h in result["held_back"]} == {".env", "app.db"}
+        assert git(clone, "status", "--porcelain").splitlines() == ["?? .env", "?? app.db"]
+    else:
+        assert result["status"] == "skipped" and result["busy"] == "merge"
+        assert (clone / ".git" / "MERGE_HEAD").exists()  # that merge is left alone
+    assert_safe(runner)
+
+
 def test_real_conflict_is_aborted_and_nothing_is_lost(origin, clone):
     diverge(origin, clone, {"a.txt": "upstream edit\n"}, {"a.txt": "my edit\n"})
     (clone / "notes.txt").write_text("uncommitted\n")

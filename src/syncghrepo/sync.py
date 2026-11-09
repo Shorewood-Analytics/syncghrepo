@@ -151,7 +151,8 @@ def process(
         report["held_back"] = save.held_back(git, path)
         if not report["held_back"]:
             return None
-        report["saved"] = None
+        if report["saved"] and not report["saved"]["commit"]:
+            report["saved"] = None  # not committed after all
         files = ", ".join(h["path"] for h in report["held_back"][:5])
         return finish("held-back", f"secret-looking or oversized files ({files}); {outcome}")
 
@@ -334,6 +335,11 @@ def process(
         act("git-sync", note=note, change=True)
         return done()
 
+    def note_saved_commit() -> None:
+        """Once git-sync has committed the saved files, the commit that holds them."""
+        if report["saved"] and not set(files) & set(save.changed_paths(git) or []):
+            report["saved"]["commit"] = git.out("rev-parse", "--short", "HEAD")
+
     # Last look right before git-sync commits (git add -A): the push above took a while.
     if held := secret_check("not committed"):
         return held
@@ -365,12 +371,18 @@ def process(
                 change=True,
                 note=f"rebase stopped; auto-resolved {len(report['resolved'])} conflict(s)",
             )
+            # The rerun commits (git add -A) and pushes: the same last look first, for
+            # files written during git-sync's fetch and rebase or a lockfile regeneration.
+            note_saved_commit()
+            if held := secret_check("rebased here, not pushed"):
+                return held
+            if busy := local.busy(git):
+                return finish("skipped", f"{busy} in progress; left alone")
             again = runner([git_sync], where)
             report["git_sync"] = {"code": again.code, "log": gitsync.log(again)}
             act("git-sync", ok=again.ok, note=gitsync.summary(again), change=True)
     else:
         act("git-sync", ok=False, note=f"exit {result.code}: {gitsync.summary(result)}")
 
-    if report["saved"] and not set(files) & set(save.changed_paths(git) or []):
-        report["saved"]["commit"] = git.out("rev-parse", "--short", "HEAD")
+    note_saved_commit()
     return done()
