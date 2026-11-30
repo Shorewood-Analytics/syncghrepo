@@ -3,8 +3,7 @@
 git-sync makes the commits (git add -A, so ignored files are never added). Before
 that, if any changed file is secret-looking (by name or content) or very large, the
 whole clone is skipped and the files reported: nothing is committed, synced or
-pushed there until a person looks. The same check covers files in commits that are
-on no remote yet, before syncghrepo pushes them.
+pushed there until a person looks.
 """
 
 import re
@@ -34,12 +33,26 @@ SECRET_TEXT = re.compile(
 )
 
 
-def changed_paths(git: Git) -> list[str] | None:
-    """Every path with uncommitted changes, including untracked (not ignored) files."""
-    result = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+class StatusFailed(Exception):
+    """git status failed: what changed is unknown, so nothing is safe to commit."""
+
+    def __init__(self, cmd: str, detail: str):
+        super().__init__(f"{cmd}: {detail}")
+        self.cmd = cmd  # the git status command line
+        self.detail = detail  # git's last line of output
+
+
+def status(git: Git, *args: str) -> str:
+    """git status output; raises StatusFailed if git status fails."""
+    result = git("status", *args)
     if not result.ok:
-        return None
-    fields = result.out.split("\0")
+        raise StatusFailed(" ".join(("git", "status", *args)), result.last_line())
+    return result.out
+
+
+def changed_paths(git: Git) -> list[str]:
+    """Every path with uncommitted changes, including untracked (not ignored) files."""
+    fields = status(git, "--porcelain=v1", "-z", "--untracked-files=all").split("\0")
     paths: list[str] = []
     i = 0
     while i < len(fields):
@@ -54,8 +67,42 @@ def changed_paths(git: Git) -> list[str] | None:
     return sorted(set(paths))
 
 
-def hold_reason(root: Path, rel: str) -> str | None:
-    """Why this path must not be auto-committed, or None if it is safe."""
+NESTED_SYNCED = "a nested git repo (synced on its own); .gitignore it or make it a submodule"
+NESTED_UNSYNCED = (
+    "a nested git repo that is not synced (in a hidden or build folder, or too deep); "
+    ".gitignore it, move it or make it a submodule"
+)
+SUBMODULE_MOVED = (
+    "a submodule at another commit than this clone records (git add -A would commit "
+    "that); commit the submodule change or run git submodule update"
+)
+
+
+def changed_submodules(git: Git) -> dict[str, bool]:
+    """Submodules (gitlinks) that git status lists as changed: path -> whether the
+    checked-out commit differs from the recorded one. False means only the files
+    inside it changed, which the parent's git add -A never commits."""
+    # Same untracked mode as changed_paths: it also decides whether a submodule's own
+    # untracked files count as a change there.
+    out = status(git, "--porcelain=v2", "-z", "--untracked-files=all")
+    found: dict[str, bool] = {}
+    fields = iter(out.split("\0"))
+    for entry in fields:
+        kind, _, rest = entry.partition(" ")
+        if kind not in ("1", "2"):
+            continue
+        # 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>; 2 adds <score> and a source path
+        parts = rest.split(" ", 8 if kind == "2" else 7)
+        if kind == "2":
+            next(fields, None)
+        if len(parts) >= 8 and parts[1].startswith("S"):
+            found[parts[-1]] = parts[1][1] == "C"
+    return found
+
+
+def hold_reason(root: Path, rel: str, synced: set[Path] | None = None) -> str | None:
+    """Why this path must not be auto-committed, or None if it is safe. synced: the
+    repos that are synced on their own (discovered clones), if known."""
     if SECRET_NAME.search(rel):
         return "secret-looking file name"
     path = root / rel
@@ -64,8 +111,11 @@ def hold_reason(root: Path, rel: str) -> str | None:
     except OSError:
         return None  # deleted: committing the deletion is safe
     if stat.S_ISDIR(info.st_mode) and (path / ".git").exists():
-        # git add -A would embed it as a gitlink; it is synced on its own instead.
-        return "a nested git repo (synced on its own); .gitignore it or make it a submodule"
+        # git add -A would embed it as a gitlink; it is synced on its own instead,
+        # unless discovery skipped it (hidden or build folder, too deep).
+        if synced is not None and path.resolve() not in synced:
+            return NESTED_UNSYNCED
+        return NESTED_SYNCED
     if not stat.S_ISREG(info.st_mode):
         return None
     if info.st_size > MAX_FILE_BYTES:
@@ -79,14 +129,73 @@ def hold_reason(root: Path, rel: str) -> str | None:
     return None
 
 
-def overwritten_ignored(git: Git, root: Path, target: str) -> list[str]:
+def blob_reason(git: Git, mode: str, blob: str) -> str | None:
+    """hold_reason's size and content rules for a committed file (git's mode and
+    blob id); the name is checked by the caller."""
+    if mode not in ("100644", "100755"):  # symlink or gitlink: no file content
+        return None
+    size = git.out("cat-file", "-s", blob)
+    if not size or not size.isdigit():
+        return "unreadable"
+    if int(size) > MAX_FILE_BYTES:
+        return f"larger than {MAX_FILE_BYTES // 2**20} MB"
+    data = git("cat-file", "blob", blob)
+    if not data.ok:
+        return "unreadable"
+    if SECRET_TEXT.search(data.out.encode("utf-8", "surrogateescape")):
+        return "contains a secret-looking string"
+    return None
+
+
+def unpushed_held_back(git: Git) -> list[dict] | None:
+    """Files added or changed by commits on HEAD that are on no remote and must not be
+    published, by the same rules as uncommitted files (held_back). A file removed by a
+    later commit still counts: the commit that added it would be pushed. None if git
+    could not list the commits."""
+    commits = git.out("rev-list", "HEAD", "--not", "--remotes")
+    if commits is None:
+        return None
+    found: dict[str, str] = {}
+    content: dict[tuple[str, str], str | None] = {}  # (mode, blob) -> reason
+    for sha in commits.split():
+        # Every file the commit adds or changes, type changes included. For a merge,
+        # -c lists the files that differ from every parent (a conflict resolution or
+        # an "evil merge"); the rest is a parent's, scanned there or already pushed.
+        listed = git("diff-tree", "-r", "-z", "-c", "--root", "--no-commit-id",
+                     "--no-renames", "--diff-filter=d", sha)  # fmt: skip
+        if not listed.ok:
+            return None
+        # ":<mode> <mode> <blob> <blob> <status>", <path>; a merge has one colon, mode
+        # and blob per parent, then the commit's own mode and blob last.
+        fields = listed.out.split("\0")
+        for meta, rel in zip(fields[::2], fields[1::2], strict=False):
+            parents = len(meta) - len(meta.lstrip(":"))
+            parts = meta.lstrip(":").split()
+            if rel in found or not parents or len(parts) < 2 * parents + 2:
+                continue
+            if SECRET_NAME.search(rel):
+                reason = "secret-looking file name"
+            else:
+                key = (parts[parents], parts[2 * parents + 1])
+                if key not in content:
+                    content[key] = blob_reason(git, *key)
+                reason = content[key]
+            if reason:
+                found[rel] = f"{reason}, in unpushed commit {sha[:7]}"
+    return [{"path": rel, "reason": reason} for rel, reason in sorted(found.items())]
+
+
+def overwritten_ignored(git: Git, root: Path, target: str) -> tuple[list[str], str | None]:
     """Ignored local files that moving HEAD to target (fast-forward or rebase) would
     replace or delete without a word: git treats ignored files as expendable. That
     happens where target adds a file at their path (or below it, if it is a file).
-    An ignored file identical to target's copy is not in the way."""
+    An ignored file identical to target's copy is not in the way. A command
+    failure is returned separately when the incoming paths cannot be verified."""
     added = git("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", target)
+    if not added.ok:
+        return [], added.last_line()
     in_the_way: set[str] = set()
-    for rel in filter(None, added.out.split("\0") if added.ok else []):
+    for rel in filter(None, added.out.split("\0")):
         parts = rel.split("/")
         for n in range(1, len(parts) + 1):
             here = root.joinpath(*parts[:n])
@@ -98,10 +207,12 @@ def overwritten_ignored(git: Git, root: Path, target: str) -> list[str]:
                     in_the_way.add("/".join(parts[:n]))
                 break
     if not in_the_way:
-        return []
+        return [], None
     literal = [f":(literal){rel}" for rel in sorted(in_the_way)]
     listed = git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *literal)
-    return sorted(set(filter(None, listed.out.split("\0")))) if listed.ok else sorted(in_the_way)
+    if not listed.ok:
+        return [], listed.last_line()
+    return sorted(set(filter(None, listed.out.split("\0")))), None
 
 
 def same_content(git: Git, path: Path, blob: str) -> bool:
@@ -118,6 +229,9 @@ def host_tag() -> str:
     return re.sub(r"[^a-z0-9-]+", "-", name).strip("-") or "host"
 
 
+WIP_NAME = re.compile(r"^wip/\d{8}-")  # the branches wip_branch names
+
+
 def wip_branch(git: Git, day: str) -> str:
     """wip/<YYYYMMDD>-<host>, plus -N if that name is taken locally or on origin."""
     for n in range(1, 1000):
@@ -131,56 +245,26 @@ def wip_branch(git: Git, day: str) -> str:
     raise RuntimeError("no free wip branch name")
 
 
-def held_back(git: Git, root: Path) -> list[dict]:
-    """Changed files that must never be committed: secret-looking or too large."""
-    paths = changed_paths(git) or []
-    return [{"path": p, "reason": r} for p in paths if (r := hold_reason(root, p))]
+def held_back(
+    git: Git,
+    root: Path,
+    synced: set[Path] | None = None,
+    submodules: dict[str, bool] | None = None,
+) -> list[dict]:
+    """Changed files that must never be committed: secret-looking or too large, a
+    nested repo, or a submodule moved to another commit. A submodule whose own files
+    changed is not held back: git add -A in the parent does not commit them.
 
-
-def blob_reason(git: Git, path: str, mode: str, blob: str) -> str | None:
-    """hold_reason for a file as committed: mode and blob as in git log --raw."""
-    if not blob.strip("0"):
-        return None  # deleted: pushing the deletion is safe
-    if SECRET_NAME.search(path):
-        return "secret-looking file name"
-    if mode not in ("100644", "100755"):
-        return None  # a symlink or a submodule
-    size = git.out("cat-file", "-s", blob)
-    if not size or not size.isdigit():
-        return "unreadable"
-    if int(size) > MAX_FILE_BYTES:
-        return f"larger than {MAX_FILE_BYTES // 2**20} MB"
-    data = git("cat-file", "blob", blob)
-    if not data.ok:
-        return f"unreadable: {data.last_line()}"
-    if SECRET_TEXT.search(data.out.encode("utf-8", "surrogateescape")):
-        return "contains a secret-looking string"
-    return None
-
-
-def unpushed_held_back(git: Git) -> list[dict]:
-    """Files in commits on HEAD that are on no remote (pushing HEAD publishes them) that
-    must never be pushed: secret-looking or too large, in any of those commits.
-
-    git log shows no diff for a merge commit unless asked; --diff-merges=combined (git
-    2.31+) lists each file a merge leaves different from all its parents: the versions
-    only the merge commit adds. Any other version comes from a parent, checked in turn."""
-    listing = git("log", "--root", "--raw", "--diff-merges=combined", "--no-renames",
-                  "--no-abbrev", "-z", "--format=", "HEAD", "--not", "--remotes")  # fmt: skip
-    if not listing.ok:
-        return [{"path": "HEAD", "reason": f"commits not checked: {listing.last_line()}"}]
-    found: dict[str, str] = {}
-    fields = iter(listing.out.split("\0"))
-    for field in fields:  # ":<old mode> <new mode> <old blob> <new blob> <status>", then path;
-        # a merge has one colon, old mode and old blob per parent ("::m1 m2 m b1 b2 b SS").
-        meta = field.strip()
-        parents = len(meta) - len(meta.lstrip(":"))
-        parts = meta[parents:].split(" ")
-        if not parents or len(parts) != 2 * parents + 3:
-            continue
-        path = next(fields, "")
-        mode, blob = parts[parents], parts[2 * parents + 1]
-        if path not in found and (reason := blob_reason(git, path, mode, blob)):
-            found[path] = reason
-    return [{"path": path, "reason": f"{reason} (in a commit on no remote)"}
-            for path, reason in sorted(found.items())]  # fmt: skip
+    Raises StatusFailed if git status fails: the check could not run.
+    """
+    paths = changed_paths(git)
+    subs = changed_submodules(git) if submodules is None else submodules
+    found = []
+    for rel in paths:
+        if rel in subs:
+            reason = SUBMODULE_MOVED if subs[rel] else None
+        else:
+            reason = hold_reason(root, rel, synced)
+        if reason:
+            found.append({"path": rel, "reason": reason})
+    return found

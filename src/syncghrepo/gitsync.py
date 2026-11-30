@@ -32,16 +32,19 @@ def find(explicit: str | None = None) -> str | None:
     return None
 
 
-def with_config(key: str, value: str) -> dict[str, str]:
-    """Environment that adds one git config setting for a command, writing nothing
-    (GIT_CONFIG_COUNT, git 2.31+), after any pairs already in the environment."""
-    count = os.environ.get("GIT_CONFIG_COUNT", "")
-    n = int(count) if count.isdigit() else 0
-    return {
-        "GIT_CONFIG_COUNT": str(n + 1),
-        f"GIT_CONFIG_KEY_{n}": key,
-        f"GIT_CONFIG_VALUE_{n}": value,
-    }
+def config_env(*pairs: tuple[str, str]) -> dict[str, str]:
+    """Environment that gives git-sync's own git commands extra config (git's
+    GIT_CONFIG_COUNT/KEY/VALUE), after any such entries already set. Nothing is
+    written to the clone's config."""
+    try:
+        start = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        start = 0
+    env = {"GIT_CONFIG_COUNT": str(start + len(pairs))}
+    for index, (key, value) in enumerate(pairs, start):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
 
 
 def summary(result: Result) -> str:

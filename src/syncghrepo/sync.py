@@ -3,7 +3,8 @@
 git-sync (simonthum/git-sync) does the actual auto-commit, fetch, fast-forward or
 rebase, and push; syncghrepo does not reimplement it. Around it, syncghrepo:
 
-- skips the clone if any changed file looks like a secret or is huge;
+- skips the clone if any changed file looks like a secret or is huge, or one in
+  the commits a new remote branch would publish for the first time;
 - never runs git-sync on the default branch: work found there moves to a new
   wip/<YYYYMMDD>-<host> branch, which is pushed and opted in; the default branch
   itself is only ever fast-forwarded;
@@ -24,12 +25,14 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from . import gitsync, local, resolve, save
 from .run import Git, Result, Runner
 
 BACKUP_PREFIX = "refs/syncghrepo/backup"
 OPT_IN = ("sync", "syncNewFiles")
+STATUS_FAILED = "git status failed; secret check and file limit not run, clone left alone"
 
 
 def make_backup(git: Git, files: list[str], moment: datetime) -> tuple[str | None, str]:
@@ -53,11 +56,6 @@ def make_backup(git: Git, files: list[str], moment: datetime) -> tuple[str | Non
     return (ref, "backup before rebase") if made.ok else (None, made.last_line())
 
 
-def overwrites(upstream: str, lost: list[str]) -> str:
-    names = ", ".join(lost[:5]) + (" ..." if len(lost) > 5 else "")
-    return f"{upstream} adds files ignored here; updating would overwrite them: {names}"
-
-
 def process(
     runner: Runner,
     path: Path,
@@ -70,10 +68,14 @@ def process(
     stale_days: int = 30,
     now: float | None = None,
     default_branch: str | None = None,
+    synced: set[Path] | None = None,
 ) -> dict:
     """Process one clone. fetch makes a dry run fetch first (it only updates
     remote-tracking refs), so its plan reflects what is on the remote now.
-    default_branch is GitHub's default branch, protected like origin/HEAD's."""
+    default_branch is the repo's default branch on GitHub, if known: it and the
+    clone's origin/HEAD are both protected, and it is the one fast-forwarded.
+    synced is the set of repos synced on their own (every discovered clone), if
+    known: an untracked nested repo outside it is reported as not synced."""
     now = time.time() if now is None else now
     moment = datetime.fromtimestamp(now).astimezone()
     git = Git(runner, path)
@@ -101,7 +103,9 @@ def process(
             changed["any"] = True
 
     def inspect() -> dict:
-        return local.inspect(runner, path, stale_days=stale_days, now=now)
+        return local.inspect(
+            runner, path, stale_days=stale_days, now=now, default_branch=default_branch
+        )
 
     def finish(status: str, note: str = "") -> dict:
         extra = {"status": status, "note": note, "fork": fork, "can_push": can_push}
@@ -123,6 +127,18 @@ def process(
         if changed["any"]:
             return finish("would-update" if dry_run else "updated")
         return finish("up-to-date")
+
+    def update_blocked(target: str, cmd: str) -> bool:
+        lost, error = save.overwritten_ignored(git, path, target)
+        if error:
+            act(cmd, ok=False, note=f"cannot check ignored paths for {target}: {error}")
+        elif lost:
+            names = ", ".join(lost[:5]) + (" ..." if len(lost) > 5 else "")
+            act(
+                cmd,
+                note=f"{target} adds files ignored here; updating would overwrite them: {names}",
+            )
+        return bool(error or lost)
 
     def fast_forward_default(branch: str | None) -> None:
         """Fast-forward the default branch when it is not checked out here."""
@@ -148,13 +164,15 @@ def process(
 
     def secret_check(outcome: str) -> dict | None:
         """The finished report if a changed file is secret-looking or too large."""
-        report["held_back"] = save.held_back(git, path)
+        try:
+            report["held_back"] = save.held_back(git, path, synced)
+        except save.StatusFailed as err:
+            act(err.cmd, ok=False, note=f"{STATUS_FAILED}: {err.detail}")
+            return finish("error", STATUS_FAILED)
         if not report["held_back"]:
             return None
-        if report["saved"] and not report["saved"]["commit"]:
-            report["saved"] = None  # not committed after all
         files = ", ".join(h["path"] for h in report["held_back"][:5])
-        return finish("held-back", f"secret-looking or oversized files ({files}); {outcome}")
+        return finish("held-back", f"files that must not be auto-committed ({files}); {outcome}")
 
     info = inspect()
     if info["busy"]:
@@ -164,30 +182,43 @@ def process(
     if not info["head"]:
         return finish("skipped", f"no commits yet on {info['branch']}; left alone")
 
-    # 1. Secret check: a hit skips the whole clone (nothing saved, synced or pushed).
-    if held := secret_check("clone skipped"):
-        return held
+    try:
+        # 1. Secret check: a hit skips the whole clone (nothing saved, synced or pushed).
+        submodules = save.changed_submodules(git)
+        held = save.held_back(git, path, synced, submodules)
+        report["held_back"] = held
+        if held:
+            files = ", ".join(h["path"] for h in held[:5])
+            return finish(
+                "held-back", f"files that must not be auto-committed ({files}); clone skipped"
+            )
 
-    # 2. Forks: bring the fork on GitHub up to date with its parent (never --force).
-    if fork and can_push:
-        cmd = f"gh repo sync {fork}"
-        act(cmd) if dry_run else act(cmd, runner(["gh", "repo", "sync", fork], where))
+        # 2. Forks: bring the fork on GitHub up to date with its parent (never --force).
+        if fork and can_push:
+            cmd = f"gh repo sync {fork}"
+            act(cmd) if dry_run else act(cmd, runner(["gh", "repo", "sync", fork], where))
 
-    # 3. Fetch. Without fetch, a dry run uses remote-tracking refs as of the last fetch.
-    if not dry_run or fetch:
-        act("git fetch --prune", git("fetch", "--quiet", "--prune"))
-        info = inspect()
-        if held := secret_check("clone skipped"):  # files written while it fetched
-            return held
+        # 3. Fetch. Without fetch, a dry run uses remote-tracking refs as of the last fetch.
+        if not dry_run or fetch:
+            act("git fetch --prune", git("fetch", "--quiet", "--prune"))
+            info = inspect()
+            if held := secret_check("clone skipped"):
+                return held
+        listed = save.changed_paths(git)
+    except save.StatusFailed as err:
+        # The secret check or the file limit cannot run, so the clone is skipped too.
+        act(err.cmd, ok=False, note=f"{STATUS_FAILED}: {err.detail}")
+        return finish("error", STATUS_FAILED)
     branch, upstream = info["branch"], info["upstream"]
     ahead, behind = info["ahead"] or 0, info["behind"] or 0
-    files = save.changed_paths(git) or []
+    # A submodule with only its own files changed: nothing the parent can commit.
+    files = [f for f in listed if f not in submodules]
     if len(files) > save.MAX_FILES:
         report["save_skipped"] = (
             f"{len(files)} files changed (over {save.MAX_FILES}; missing .gitignore?)"
         )
         return done()
-    protected = local.is_protected(branch, info["default_branch"], default_branch)
+    protected = local.is_protected(branch, info["default_branch"], local.origin_default(git))
 
     # 4a. The default branch with no uncommitted work: fast-forward only, never git-sync.
     if protected and not files:
@@ -198,9 +229,9 @@ def process(
             )
         elif upstream and ahead:
             act("git push (skipped)", note=f"{ahead} local commit(s) on {branch} are not pushed")
-        elif upstream and behind and (lost := save.overwritten_ignored(git, path, upstream)):
-            act("git merge --ff-only (skipped)", note=overwrites(upstream, lost))
         elif upstream and behind:
+            if update_blocked(upstream, "git merge --ff-only (skipped)"):
+                return done()
             merged = None if dry_run else git("merge", "--ff-only", "--quiet", upstream)
             act(f"git merge --ff-only {upstream}", merged, f"fast-forward by {behind}", change=True)
         elif not upstream and info["unpushed"]:
@@ -235,29 +266,32 @@ def process(
         )
         return done()
 
-    # Commits on no remote are about to be pushed (push -u or git-sync): check them too.
-    if info["unpushed"]:
-        report["held_back"] = save.unpushed_held_back(git)
-        if report["held_back"]:
-            names = ", ".join(h["path"] for h in report["held_back"][:5])
+    # A new remote branch (git push -u, or a wip/ branch carrying the default branch's
+    # local commits) publishes commits that are on no remote yet: they get the same
+    # secret check as uncommitted files first.
+    if protected or not upstream or ahead:
+        unpushed = save.unpushed_held_back(git)
+        if unpushed is None:
+            act("git rev-list HEAD --not --remotes", ok=False, note="could not list them")
+            return done()
+        if unpushed:
+            report["held_back"] = unpushed
+            names = ", ".join(h["path"] for h in unpushed[:5])
             return finish(
                 "held-back",
-                f"secret-looking or oversized files in local commits ({names}); not pushed",
+                f"files that must not be published, in unpushed commits ({names}); not pushed",
             )
 
     # git-sync would fast-forward or rebase onto the upstream: the same ignored-file check.
-    if behind and not protected and (lost := save.overwritten_ignored(git, path, upstream)):
-        act("git-sync (skipped)", note=overwrites(upstream, lost))
+    if behind and not protected and update_blocked(upstream, "git-sync (skipped)"):
         return done()
 
-    # git-sync's own read-only check: refuses staged changes, odd file states, ... A branch
-    # with no remote yet (it gets origin below) is checked as if it had origin already.
-    check_cmd = [git_sync, "-s", "-n", "check"]
-    check = (
-        runner(check_cmd, where)
-        if remote
-        else runner(check_cmd, where, gitsync.with_config(f"branch.{branch}.remote", "origin"))
-    )
+    # git-sync's own read-only check: refuses staged changes, odd file states, ...
+    # It runs before anything is changed, also on a branch with no remote yet (it
+    # would stop at "no configured remote"): origin is the remote it is pushed to.
+    probe = None if remote else gitsync.config_env((f"branch.{branch}.remote", "origin"))
+    command = [git_sync, "-s", "-n", "check"]
+    check = runner(command, where, probe) if probe else runner(command, where)
     act("git-sync -s -n check", ok=check.ok, note=gitsync.summary(check))
     if not check.ok:
         report["git_sync"] = {"code": check.code, "log": gitsync.log(check)}
@@ -271,6 +305,20 @@ def process(
         if switched is not None and not switched.ok:
             return done()
         branch, upstream, behind, pending = target, None, 0, 0
+    elif not upstream and save.WIP_NAME.match(branch):
+        # A wip/ branch left without its remote branch because another clone of the
+        # repo pushed that name first (its push -u is rejected): take a free name.
+        theirs = f"refs/remotes/origin/{branch}"
+        if (
+            git("show-ref", "--quiet", "--verify", theirs).ok
+            and not git("merge-base", "--is-ancestor", theirs, "HEAD").ok
+        ):
+            target = save.wip_branch(git, moment.strftime("%Y%m%d"))
+            renamed = None if dry_run else git("branch", "-m", target)
+            act(f"git branch -m {target}", renamed, f"{branch} is taken on origin", change=True)
+            if renamed is not None and not renamed.ok:
+                return done()
+            branch = target
     if not upstream:  # git-sync needs a same-named remote branch: create it
         pushed = (
             None if dry_run else git("push", "--quiet", "-u", "origin", f"HEAD:refs/heads/{branch}")
@@ -312,11 +360,10 @@ def process(
                 return done()
             report["backup_refs"].append(ref)
 
-    if files:
-        report["saved"] = {"branch": branch, "files": files, "commit": None}
-
     # 8. git-sync.
     if dry_run:
+        if files:
+            report["saved"] = {"branch": branch, "files": files, "commit": None}
         steps = [f"commit {len(files)} file(s)"] if files else []
         if behind:
             steps.append(
@@ -335,23 +382,55 @@ def process(
         act("git-sync", note=note, change=True)
         return done()
 
-    def note_saved_commit() -> None:
-        """Once git-sync has committed the saved files, the commit that holds them."""
-        if report["saved"] and not set(files) & set(save.changed_paths(git) or []):
-            report["saved"]["commit"] = git.out("rev-parse", "--short", "HEAD")
+    def committed() -> bool:
+        """Whether every file is in a new commit. git-sync can exit 0 when its own
+        commit was refused (a commit hook, signing, no identity): it only checks for
+        unstaged changes afterwards, and the refused files are left staged."""
+        try:
+            remaining = save.changed_paths(git)
+        except save.StatusFailed:
+            return False  # cannot tell, so not committed
+        moved = git.out("rev-parse", "HEAD") != head_before
+        return moved and not set(files) & set(remaining)
 
+    def record_saved_commit() -> None:
+        if files and committed():
+            commit = git.out("rev-parse", "--short", "HEAD")
+            report["saved"] = {"branch": branch, "files": files, "commit": commit}
+
+    head_before = git.out("rev-parse", "HEAD")
+    # git-sync decides whether to commit from git status, which status.showUntrackedFiles=no
+    # would leave without the new files; and it checks the tree is clean after its
+    # commit with git diff, which counts edits inside a submodule (the parent cannot
+    # commit those).
+    settings = [("status.showUntrackedFiles", "normal")]
+    if submodules:
+        settings.append(("diff.ignoreSubmodules", "dirty"))
+    marker = f"syncghrepo-{uuid4().hex}"
+    env = {**gitsync.config_env(*settings), "GIT_REFLOG_ACTION": marker}
     # Last look right before git-sync commits (git add -A): the push above took a while.
     if held := secret_check("not committed"):
         return held
     if busy := local.busy(git):  # started by someone else since the start: not ours
         return finish("skipped", f"{busy} in progress; left alone")
-    result = runner([git_sync], where)
+    result = runner([git_sync], where, env)
     report["git_sync"] = {"code": result.code, "log": gitsync.log(result)}
-    if result.ok:
+    if result.ok and files and not committed():
+        try:
+            left = sorted(set(files) & set(save.changed_paths(git) or files))
+        except save.StatusFailed:
+            left = files  # cannot tell which, so all of them
+        shown = ", ".join(left[:5]) + (" ..." if len(left) > 5 else "")
+        note = f"auto-commit did not complete (a commit hook, signing or identity?); {shown}"
+        act("git-sync", ok=False, note=note)
+    elif result.ok:
         act("git-sync", ok=True, note=gitsync.summary(result), change=gitsync.did_something(result))
     elif result.code == 1 and local.busy(git) == "rebase":
-        # git-sync's own rebase stopped. Exit 2 (unsafe state) means it found one already
-        # in progress and did nothing: that one is someone else's and is left alone.
+        # A rebase started independently during git-sync's fetch also gives exit 1.
+        # Only recover a rebase whose HEAD reflog identifies this invocation.
+        action = git.out("reflog", "show", "-1", "--format=%gs", "HEAD")
+        if not action or not action.startswith(f"{marker} ("):
+            return finish("skipped", "cannot identify the rebase as ours; left in progress")
         report["resolved"], report["conflicts"] = resolve.finish_rebase(git, runner, path)
         if report["conflicts"]:
             names = ", ".join(c["path"] or "?" for c in report["conflicts"])
@@ -373,16 +452,16 @@ def process(
             )
             # The rerun commits (git add -A) and pushes: the same last look first, for
             # files written during git-sync's fetch and rebase or a lockfile regeneration.
-            note_saved_commit()
+            record_saved_commit()
             if held := secret_check("rebased here, not pushed"):
                 return held
             if busy := local.busy(git):
                 return finish("skipped", f"{busy} in progress; left alone")
-            again = runner([git_sync], where)
+            again = runner([git_sync], where, env)
             report["git_sync"] = {"code": again.code, "log": gitsync.log(again)}
             act("git-sync", ok=again.ok, note=gitsync.summary(again), change=True)
     else:
         act("git-sync", ok=False, note=f"exit {result.code}: {gitsync.summary(result)}")
 
-    note_saved_commit()
+    record_saved_commit()
     return done()

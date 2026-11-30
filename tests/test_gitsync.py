@@ -44,15 +44,28 @@ def test_summary_and_did_something():
 
 def test_with_config_adds_after_pairs_already_in_the_environment(tmp_path, monkeypatch):
     monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
-    assert gitsync.with_config("branch.x.remote", "origin") == {
+    assert gitsync.config_env(("branch.x.remote", "origin")) == {
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "branch.x.remote",
         "GIT_CONFIG_VALUE_0": "origin",
     }  # fmt: skip
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Ben")
-    env = gitsync.with_config("branch.x.remote", "origin")
+    env = gitsync.config_env(("branch.x.remote", "origin"))
     assert env["GIT_CONFIG_COUNT"] == "2" and env["GIT_CONFIG_KEY_1"] == "branch.x.remote"
     seen = run(["git", "config", "--get-regexp", "^(user.name|branch.x.remote)$"], str(tmp_path),
                env=env)  # fmt: skip
     assert seen.out.splitlines() == ["user.name Ben", "branch.x.remote origin"]
+
+
+def test_config_env_adds_after_existing_entries(monkeypatch):
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    assert gitsync.config_env(("a.b", "1")) == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "a.b",
+        "GIT_CONFIG_VALUE_0": "1",
+    }
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")  # e.g. the user's own entries 0 and 1
+    env = gitsync.config_env(("a.b", "1"), ("c.d", "2"))
+    assert env["GIT_CONFIG_COUNT"] == "4"
+    assert (env["GIT_CONFIG_KEY_2"], env["GIT_CONFIG_VALUE_3"]) == ("a.b", "2")
