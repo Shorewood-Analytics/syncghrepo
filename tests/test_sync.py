@@ -3,7 +3,9 @@
 
 import hashlib
 import re
+import subprocess
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from conftest import GIT_SYNC, FakeRunner, commit, fake_token, git, remote_head
@@ -44,6 +46,10 @@ def config(repo, key):
         return git(repo, "config", "--get", key)
     except Exception:
         return None
+
+
+def git_in(repo):
+    return Git(FakeRunner(), repo)
 
 
 def cmds(result):
@@ -186,6 +192,105 @@ def test_secret_hit_skips_the_whole_clone(origin, clone, monkeypatch):
     assert runner.git_sync_calls() == []
     assert not {"commit", "add", "fetch", "pull", "push", "switch"} & set(runner.git_subcommands())
     assert_safe(runner)
+
+
+def test_secrets_in_commits_on_no_remote_are_never_pushed(origin, clone):
+    git(clone, "switch", "-q", "-c", "experiment")  # local only: syncghrepo would push it
+    commit(clone, ".env", "API_KEY=x\n")
+    commit(clone, "settings.py", "TOKEN = '" + fake_token() + "'\n")
+    commit(clone, "settings.py", "TOKEN = None\n")  # removed again, but still in history
+    commit(clone, "ok.py", "print('hi')\n")
+    (clone / "notes.txt").write_text("uncommitted\n")
+
+    result, runner = apply(clone)
+
+    held = {h["path"]: h["reason"] for h in result["held_back"]}
+    assert set(held) == {".env", "settings.py"}, result["actions"]
+    assert "secret-looking string" in held["settings.py"]
+    assert fake_token() not in str(result)
+    assert result["status"] == "held-back" and "not pushed" in result["note"]
+    assert remote_head(origin, "experiment") is None
+    assert "push" not in runner.git_subcommands() and runner.git_sync_calls() == []
+    assert git(clone, "status", "--porcelain") == "?? notes.txt"
+    assert_safe(runner)
+
+
+def test_secrets_added_in_a_merge_commit_are_never_pushed(origin, clone):
+    """git log shows no diff for a merge commit unless asked: a file that only the merge
+    commit adds is checked too."""
+    git(clone, "switch", "-q", "-c", "side")
+    commit(clone, "s.txt", "side\n")
+    git(clone, "switch", "-q", "-c", "experiment", "main")  # local only: it would be pushed
+    commit(clone, "e.txt", "experiment\n")
+    git(clone, "merge", "-q", "--no-ff", "--no-commit", "side")
+    (clone / ".env").write_text("API_KEY=x\n")
+    git(clone, "add", ".env")
+    git(clone, "commit", "-q", "-m", "merge side")
+    (clone / "notes.txt").write_text("uncommitted\n")
+
+    result, runner = apply(clone)
+
+    assert [h["path"] for h in result["held_back"]] == [".env"], result["actions"]
+    assert result["status"] == "held-back" and "not pushed" in result["note"]
+    assert remote_head(origin, "experiment") is None
+    assert "push" not in runner.git_subcommands() and runner.git_sync_calls() == []
+
+
+def test_files_a_merge_brings_in_from_a_remote_are_not_checked_again(origin, clone):
+    origin.advance("fixture.db", "public test data\n")  # already on GitHub
+    git(clone, "switch", "-q", "-c", "experiment")
+    commit(clone, "e.txt", "experiment\n")
+    git(clone, "fetch", "-q")
+    git(clone, "merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    (clone / "notes.txt").write_text("work\n")
+
+    result, _ = apply(clone)
+
+    assert result["status"] == "updated" and result["held_back"] == [], result["actions"]
+    assert remote_head(origin, "experiment") == head(clone)
+
+
+def test_secrets_in_local_default_branch_commits_do_not_leave_on_a_wip_branch(origin, clone):
+    commit(clone, "deploy.cfg", "token = " + fake_token() + "\n")
+    (clone / "notes.txt").write_text("uncommitted\n")
+    result, runner = apply(clone)
+    assert [h["path"] for h in result["held_back"]] == ["deploy.cfg"]
+    assert result["status"] == "held-back"
+    assert git(clone, "branch", "--show-current") == "main"
+    assert git(origin.bare, "for-each-ref", "refs/heads/wip") == ""
+    assert "push" not in runner.git_subcommands()
+
+
+def test_commits_already_on_a_remote_are_not_checked_again(origin, clone):
+    feature(clone)
+    commit(clone, "fixture.db", "pushed earlier\n")
+    git(clone, "push", "-q")
+    commit(clone, "ok.py", "print('hi')\n")
+    result, _ = apply(clone)
+    assert result["status"] == "updated" and result["held_back"] == []
+    assert remote_head(origin, "feat") == head(clone)
+
+
+@pytest.mark.parametrize("during", ["fetch", "push"])
+def test_secrets_that_appear_during_the_run_are_never_committed(origin, clone, during):
+    git(clone, "switch", "-q", "-c", "idea")  # local only, so it is pushed with -u first
+    commit(clone, "i.txt", "idea\n")
+    (clone / "notes.txt").write_text("work\n")
+
+    def write_secrets(cmd):  # e.g. a dev server or agent writing in the clone meanwhile
+        if during in cmd:
+            (clone / ".env").write_text("API_KEY=x\n")
+            (clone / "app.db").write_text("data\n")
+
+    result, runner = apply(clone, FakeRunner(git_hook=write_secrets))
+
+    assert result["status"] == "held-back", result["actions"]
+    assert {h["path"] for h in result["held_back"]} == {".env", "app.db"}
+    assert result["saved"] is None
+    assert [] not in runner.git_sync_calls()  # git-sync itself never ran
+    assert git(clone, "status", "--porcelain").splitlines() == ["?? .env", "?? app.db",
+                                                                "?? notes.txt"]  # fmt: skip
+    assert not (remote_head(origin, "idea") and git(origin.bare, "ls-tree", "idea", ".env"))
 
 
 def test_secret_in_a_never_pushed_commit_is_not_published(origin, clone):
@@ -331,6 +436,78 @@ def test_ignored_files_are_never_committed(origin, clone):
     assert (clone / "debug.log").exists()
 
 
+@pytest.mark.parametrize("branch", ["main", "feat"])
+@pytest.mark.parametrize("diff_failed", [False, True])
+def test_ignored_local_files_are_never_overwritten_by_an_update(origin, clone, branch, diff_failed):
+    """git treats ignored files as expendable: a fast-forward or rebase that brings in a
+    file at an ignored path would silently replace the only local copy."""
+    commit(clone, ".gitignore", "settings.local.json\n")
+    git(clone, "push", "-q", "origin", "main")
+    if branch == "feat":
+        feature(clone)
+        commit(clone, "mine.txt", "local commit to push\n")
+    (clone / "settings.local.json").write_text('{"my": "only copy"}\n')
+    git(origin.seed, "fetch", "-q")
+    git(origin.seed, "switch", "-q", "-C", branch, f"origin/{branch}")
+    (origin.seed / "settings.local.json").write_text('{"template": true}\n')
+    git(origin.seed, "add", "-f", "settings.local.json")
+    git(origin.seed, "commit", "-q", "-m", "add a template")
+    git(origin.seed, "push", "-q", "origin", branch)
+    before = head(clone)
+
+    def fail_incoming_diff(cmd):
+        if diff_failed and "diff" in cmd and "--diff-filter=A" in cmd:
+            return Result(124, "", "git diff timed out")
+        return None
+
+    result, runner = apply(clone, FakeRunner(git_hook=fail_incoming_diff))
+
+    assert (clone / "settings.local.json").read_text() == '{"my": "only copy"}\n'
+    assert head(clone) == before
+    if diff_failed:
+        assert result["status"] == "error"
+        assert "git diff timed out" in result["note"]
+    else:
+        assert any("settings.local.json" in a["note"] for a in result["actions"])
+    assert [] not in runner.git_sync_calls()
+    assert_safe(runner)
+
+
+def test_ignored_files_in_the_way_of_new_folders_and_files_are_found(origin, clone):
+    commit(clone, ".gitignore", "conf\ncache\nfree\n")
+    git(clone, "push", "-q", "origin", "main")
+    (clone / "conf").write_text("precious\n")  # upstream adds conf/x.json: a folder here
+    (clone / "cache").mkdir()
+    (clone / "cache" / "a").write_text("inside\n")  # upstream adds a file named cache
+    (clone / "free").mkdir()  # upstream adds free/new.txt: no file is replaced
+    git(origin.seed, "pull", "-q")
+    for name in ("conf/x.json", "cache", "free/new.txt"):
+        (origin.seed / name).parent.mkdir(exist_ok=True)
+        (origin.seed / name).write_text("{}\n")
+        git(origin.seed, "add", "-f", name)
+    git(origin.seed, "commit", "-q", "-m", "track them")
+    git(origin.seed, "push", "-q")
+    git(clone, "fetch", "-q")
+    assert save.overwritten_ignored(git_in(clone), clone, "origin/main") == (
+        ["cache/a", "conf"],
+        None,
+    )
+
+
+def test_an_identical_ignored_file_does_not_block_the_update(origin, clone):
+    commit(clone, ".gitignore", "gen.json\n")
+    git(clone, "push", "-q", "origin", "main")
+    (clone / "gen.json").write_text("{}\n")
+    git(origin.seed, "fetch", "-q")
+    git(origin.seed, "switch", "-q", "-C", "main", "origin/main")
+    (origin.seed / "gen.json").write_text("{}\n")
+    git(origin.seed, "add", "-f", "gen.json")
+    git(origin.seed, "commit", "-q", "-m", "track gen.json")
+    git(origin.seed, "push", "-q", "origin", "main")
+    result, _ = apply(clone)
+    assert result["status"] == "updated" and head(clone) == remote_head(origin, "main")
+
+
 def test_too_many_files_is_not_auto_saved(origin, clone, monkeypatch):
     monkeypatch.setattr(save, "MAX_FILES", 2)
     for n in range(3):
@@ -355,6 +532,30 @@ def test_git_sync_refusal_is_reported_and_nothing_changes(origin, clone):
     assert head(clone) == before
     assert config(clone, "branch.feat.sync") is None
     assert result["git_sync"]["code"] == 1
+
+
+@pytest.mark.parametrize("branch", ["idea", "main"])
+def test_git_sync_check_runs_first_for_a_branch_with_no_remote(origin, clone, branch):
+    """idea is local only; main has lost its upstream config. Both would be pushed (main
+    via a wip/ branch) before git-sync ran, so its read-only check must come first."""
+    if branch == "main":
+        git(clone, "branch", "--unset-upstream")
+    else:
+        git(clone, "switch", "-q", "-c", branch)
+    commit(clone, "i.txt", "idea\n")
+    (clone / "staged.txt").write_text("staged\n")
+    git(clone, "add", "staged.txt")  # git-sync refuses staged changes
+    refs = git(clone, "for-each-ref")
+
+    result, runner = apply(clone)
+
+    assert result["status"] == "error" and "handle manually" in result["note"]
+    assert runner.git_sync_calls() == [["-s", "-n", "check"]]
+    assert git(clone, "branch", "--show-current") == branch
+    assert git(clone, "for-each-ref") == refs  # nothing pushed, no wip/ branch
+    assert git(origin.bare, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    assert "branch.idea" not in git(clone, "config", "--list")
+    assert_safe(runner)
 
 
 @pytest.mark.parametrize("where", ["local-only branch", "default branch without upstream"])
@@ -433,6 +634,52 @@ def test_trivial_conflicts_are_resolved_then_pushed(origin, clone):
     assert_safe(runner)
 
 
+@pytest.mark.parametrize("meanwhile", ["secrets", "merge"])
+def test_git_sync_rerun_gets_the_same_last_look(origin, clone, meanwhile):
+    """After the auto-resolved rebase, git-sync runs again: it commits (git add -A) and
+    pushes. Files written during git-sync's fetch and rebase or the lockfile
+    regeneration, or a merge someone started, stop it like before the first run."""
+    commit(clone, "uv.lock", "lock base\n")
+    git(clone, "push", "-q", "origin", "main")
+    git(clone, "branch", "other")
+    git(clone, "switch", "-q", "other")
+    commit(clone, "o.txt", "other\n")
+    git(clone, "switch", "-q", "main")
+    diverge(origin, clone, {"uv.lock": "lock upstream\n"}, {"uv.lock": "lock mine\n"})
+    (clone / "notes.txt").write_text("work\n")  # committed by git-sync's first run
+    remote_before = remote_head(origin, "feat")
+
+    def uv_lock(cmd, cwd):
+        (clone / "uv.lock").write_text("lock regenerated\n")
+        if meanwhile == "secrets":  # e.g. a dev server or agent writing in the clone
+            (clone / ".env").write_text("API_KEY=x\n")
+            (clone / "app.db").write_text("data\n")
+        return Result(0)
+
+    class MergeStartsAfterTheRebase(FakeRunner):  # someone starts one as it finishes
+        def __call__(self, cmd, cwd=None, env=None):
+            result = super().__call__(cmd, cwd, env)
+            if meanwhile == "merge" and cmd[0] == "git" and cmd[-2:] == ["rebase", "--continue"]:
+                git(clone, "merge", "-q", "--no-ff", "--no-commit", "other")
+            return result
+
+    result, runner = apply(clone, MergeStartsAfterTheRebase(tools={("uv", "lock"): uv_lock}))
+
+    assert len(runner.git_sync_calls()) == 2, result["actions"]  # check, sync; no rerun
+    assert remote_head(origin, "feat") == remote_before  # nothing pushed
+    assert git(clone, "merge-base", "--is-ancestor", "origin/feat", "HEAD") == ""  # rebased
+    assert result["saved"]["files"] == ["notes.txt"]
+    assert result["saved"]["commit"] == git(clone, "rev-parse", "--short", "HEAD")
+    if meanwhile == "secrets":
+        assert result["status"] == "held-back" and "not pushed" in result["note"]
+        assert {h["path"] for h in result["held_back"]} == {".env", "app.db"}
+        assert git(clone, "status", "--porcelain").splitlines() == ["?? .env", "?? app.db"]
+    else:
+        assert result["status"] == "skipped" and result["busy"] == "merge"
+        assert (clone / ".git" / "MERGE_HEAD").exists()  # that merge is left alone
+    assert_safe(runner)
+
+
 def test_real_conflict_is_aborted_and_nothing_is_lost(origin, clone):
     diverge(origin, clone, {"a.txt": "upstream edit\n"}, {"a.txt": "my edit\n"})
     (clone / "notes.txt").write_text("uncommitted\n")
@@ -456,6 +703,70 @@ def test_real_conflict_is_aborted_and_nothing_is_lost(origin, clone):
     again, _ = apply(clone)  # still conflicted: the same backup is reused, not duplicated
     assert again["backup_refs"] == [backup]
     assert git(clone, "for-each-ref", "refs/syncghrepo").count("\n") == 0
+
+
+def test_failed_rebase_abort_is_an_error_not_nothing_lost(origin, clone):
+    diverge(origin, clone, {"a.txt": "upstream edit\n"}, {"a.txt": "my edit\n"})
+
+    def lock_index(cmd):  # e.g. an editor's git process holds the index lock
+        if "rebase" in cmd and "--abort" in cmd:
+            (clone / ".git" / "index.lock").write_text("")
+
+    result, _ = apply(clone, FakeRunner(git_hook=lock_index))
+
+    assert result["busy"] == "rebase"  # git rebase --abort failed: still mid-rebase
+    assert result["status"] == "error"
+    assert "still in progress" in result["note"] and "nothing lost" not in result["note"]
+    (abort,) = [a for a in result["actions"] if a["cmd"] == "git rebase --abort"]
+    assert abort["ok"] is False and "back as it was" not in abort["note"]
+    (backup,) = result["backup_refs"]
+    assert backup in result["note"]
+
+
+class RebaseStartsInsideGitSync(FakeRunner):
+    """git-sync is about to run when someone starts a rebase: the race git-sync's exit 2
+    (unsafe state, nothing done) reports."""
+
+    def __init__(self, start):
+        super().__init__()
+        self.start = start
+
+    def __call__(self, cmd, cwd=None, env=None):
+        if Path(cmd[0]).name == "git-sync" and len(cmd) == 1:
+            self.start()
+        return super().__call__(cmd, cwd, env)
+
+
+@pytest.mark.parametrize("when", ["before git-sync", "inside git-sync"])
+def test_someone_elses_rebase_is_never_taken_over(origin, clone, when):
+    """A rebase syncghrepo did not start is left exactly as it is: never aborted or
+    continued, and the person's conflict resolution in progress is kept."""
+    git(clone, "switch", "-q", "-c", "other")
+    commit(clone, "a.txt", "other side\n")
+    git(clone, "switch", "-q", "main")
+    feature(clone)
+    commit(clone, "a.txt", "feat side\n")  # a local commit to push: git-sync will run
+
+    def start_rebase():
+        rebase = subprocess.run(["git", "rebase", "other"], cwd=clone, capture_output=True)
+        assert rebase.returncode != 0  # stops on the conflict in a.txt
+        (clone / "a.txt").write_text("my careful manual resolution\n")
+
+    def hook(cmd):
+        if "branch.feat.syncNewFiles" in cmd and "--get" not in cmd:  # after the check
+            start_rebase()
+
+    runner = (
+        FakeRunner(git_hook=hook) if when == "before git-sync" else RebaseStartsInsideGitSync(
+            start_rebase)
+    )  # fmt: skip
+    result, _ = apply(clone, runner)
+
+    assert (clone / "a.txt").read_text() == "my careful manual resolution\n"
+    assert (clone / ".git" / "rebase-merge").is_dir()  # still that person's rebase
+    assert not {"git rebase --abort", "git rebase --continue"} & set(cmds(result))
+    assert result["status"] in ("skipped", "error") and "nothing lost" not in result["note"]
+    assert result["conflicts"] == [] and result["busy"] == "rebase"
 
 
 def test_rejected_push_is_reported_never_forced(origin, clone):
@@ -553,6 +864,19 @@ def test_commits_on_main_are_never_pushed(origin, clone):
     assert remote_head(origin, "main") == before
     assert "push" not in runner.git_subcommands() and runner.git_sync_calls() == []
     assert any("not pushed" in a["note"] for a in result["actions"])
+
+
+def test_githubs_default_branch_is_protected_without_origin_head(origin, clone):
+    git(origin.seed, "push", "-q", "origin", "main:develop")
+    git(clone, "fetch", "-q")
+    git(clone, "switch", "-q", "develop")
+    git(clone, "remote", "set-head", "origin", "-d")  # e.g. git init + git remote add
+    (clone / "a.txt").write_text("half-done\n")
+    before = remote_head(origin, "develop")
+    result, _ = apply(clone, default_branch="develop")
+    assert result["status"] == "updated", result["actions"]
+    assert remote_head(origin, "develop") == before
+    assert result["saved"]["branch"] == WIP and config(clone, "branch.develop.sync") is None
 
 
 def test_deleted_upstream_is_not_recreated(origin, clone):

@@ -25,6 +25,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from . import gitsync, local, resolve, save
 from .run import Git, Result, Runner
@@ -111,6 +112,10 @@ def process(
         return {**inspect(), **report, **extra}
 
     def done() -> dict:
+        aborted = next((a for a in actions if a["cmd"] == "git rebase --abort"), None)
+        if aborted and aborted["ok"] is False:  # the clone is left mid-rebase
+            backup = ", ".join(report["backup_refs"]) or "none"
+            return finish("error", f"{aborted['note']}; backup: {backup}")
         if report["conflicts"]:
             if dry_run:
                 return finish("conflict", "predicted conflicts; the rebase would be aborted")
@@ -122,6 +127,18 @@ def process(
         if changed["any"]:
             return finish("would-update" if dry_run else "updated")
         return finish("up-to-date")
+
+    def update_blocked(target: str, cmd: str) -> bool:
+        lost, error = save.overwritten_ignored(git, path, target)
+        if error:
+            act(cmd, ok=False, note=f"cannot check ignored paths for {target}: {error}")
+        elif lost:
+            names = ", ".join(lost[:5]) + (" ..." if len(lost) > 5 else "")
+            act(
+                cmd,
+                note=f"{target} adds files ignored here; updating would overwrite them: {names}",
+            )
+        return bool(error or lost)
 
     def fast_forward_default(branch: str | None) -> None:
         """Fast-forward the default branch when it is not checked out here."""
@@ -144,6 +161,18 @@ def process(
                 else git("fetch", "--quiet", ".", f"{tracking}:refs/heads/{default}")
             )
             act(cmd, fetched, note, change=True)
+
+    def secret_check(outcome: str) -> dict | None:
+        """The finished report if a changed file is secret-looking or too large."""
+        try:
+            report["held_back"] = save.held_back(git, path, synced)
+        except save.StatusFailed as err:
+            act(err.cmd, ok=False, note=f"{STATUS_FAILED}: {err.detail}")
+            return finish("error", STATUS_FAILED)
+        if not report["held_back"]:
+            return None
+        files = ", ".join(h["path"] for h in report["held_back"][:5])
+        return finish("held-back", f"files that must not be auto-committed ({files}); {outcome}")
 
     info = inspect()
     if info["busy"]:
@@ -173,6 +202,8 @@ def process(
         if not dry_run or fetch:
             act("git fetch --prune", git("fetch", "--quiet", "--prune"))
             info = inspect()
+            if held := secret_check("clone skipped"):
+                return held
         listed = save.changed_paths(git)
     except save.StatusFailed as err:
         # The secret check or the file limit cannot run, so the clone is skipped too.
@@ -199,6 +230,8 @@ def process(
         elif upstream and ahead:
             act("git push (skipped)", note=f"{ahead} local commit(s) on {branch} are not pushed")
         elif upstream and behind:
+            if update_blocked(upstream, "git merge --ff-only (skipped)"):
+                return done()
             merged = None if dry_run else git("merge", "--ff-only", "--quiet", upstream)
             act(f"git merge --ff-only {upstream}", merged, f"fast-forward by {behind}", change=True)
         elif not upstream and info["unpushed"]:
@@ -236,7 +269,7 @@ def process(
     # A new remote branch (git push -u, or a wip/ branch carrying the default branch's
     # local commits) publishes commits that are on no remote yet: they get the same
     # secret check as uncommitted files first.
-    if protected or not upstream:
+    if protected or not upstream or ahead:
         unpushed = save.unpushed_held_back(git)
         if unpushed is None:
             act("git rev-list HEAD --not --remotes", ok=False, note="could not list them")
@@ -245,8 +278,13 @@ def process(
             report["held_back"] = unpushed
             names = ", ".join(h["path"] for h in unpushed[:5])
             return finish(
-                "held-back", f"files that must not be published, in unpushed commits ({names})"
+                "held-back",
+                f"files that must not be published, in unpushed commits ({names}); not pushed",
             )
+
+    # git-sync would fast-forward or rebase onto the upstream: the same ignored-file check.
+    if behind and not protected and update_blocked(upstream, "git-sync (skipped)"):
+        return done()
 
     # git-sync's own read-only check: refuses staged changes, odd file states, ...
     # It runs before anything is changed, also on a branch with no remote yet (it
@@ -355,6 +393,11 @@ def process(
         moved = git.out("rev-parse", "HEAD") != head_before
         return moved and not set(files) & set(remaining)
 
+    def record_saved_commit() -> None:
+        if files and committed():
+            commit = git.out("rev-parse", "--short", "HEAD")
+            report["saved"] = {"branch": branch, "files": files, "commit": commit}
+
     head_before = git.out("rev-parse", "HEAD")
     # git-sync decides whether to commit from git status, which status.showUntrackedFiles=no
     # would leave without the new files; and it checks the tree is clean after its
@@ -363,7 +406,13 @@ def process(
     settings = [("status.showUntrackedFiles", "normal")]
     if submodules:
         settings.append(("diff.ignoreSubmodules", "dirty"))
-    env = gitsync.config_env(*settings)
+    marker = f"syncghrepo-{uuid4().hex}"
+    env = {**gitsync.config_env(*settings), "GIT_REFLOG_ACTION": marker}
+    # Last look right before git-sync commits (git add -A): the push above took a while.
+    if held := secret_check("not committed"):
+        return held
+    if busy := local.busy(git):  # started by someone else since the start: not ours
+        return finish("skipped", f"{busy} in progress; left alone")
     result = runner([git_sync], where, env)
     report["git_sync"] = {"code": result.code, "log": gitsync.log(result)}
     if result.ok and files and not committed():
@@ -376,13 +425,23 @@ def process(
         act("git-sync", ok=False, note=note)
     elif result.ok:
         act("git-sync", ok=True, note=gitsync.summary(result), change=gitsync.did_something(result))
-    elif local.busy(git) == "rebase":
+    elif result.code == 1 and local.busy(git) == "rebase":
+        # A rebase started independently during git-sync's fetch also gives exit 1.
+        # Only recover a rebase whose HEAD reflog identifies this invocation.
+        action = git.out("reflog", "show", "-1", "--format=%gs", "HEAD")
+        if not action or not action.startswith(f"{marker} ("):
+            return finish("skipped", "cannot identify the rebase as ours; left in progress")
         report["resolved"], report["conflicts"] = resolve.finish_rebase(git, runner, path)
         if report["conflicts"]:
             names = ", ".join(c["path"] or "?" for c in report["conflicts"])
             act("git-sync", ok=False, note=f"rebase stopped on conflicts in {names}")
+            aborted = git("rebase", "--abort")
             act(
-                "git rebase --abort", git("rebase", "--abort"), "branch back as it was; backup kept"
+                "git rebase --abort",
+                aborted,
+                "branch back as it was; backup kept"
+                if aborted.ok
+                else "git rebase --abort failed, the rebase is still in progress",
             )
         else:
             act(
@@ -391,13 +450,18 @@ def process(
                 change=True,
                 note=f"rebase stopped; auto-resolved {len(report['resolved'])} conflict(s)",
             )
+            # The rerun commits (git add -A) and pushes: the same last look first, for
+            # files written during git-sync's fetch and rebase or a lockfile regeneration.
+            record_saved_commit()
+            if held := secret_check("rebased here, not pushed"):
+                return held
+            if busy := local.busy(git):
+                return finish("skipped", f"{busy} in progress; left alone")
             again = runner([git_sync], where, env)
             report["git_sync"] = {"code": again.code, "log": gitsync.log(again)}
             act("git-sync", ok=again.ok, note=gitsync.summary(again), change=True)
     else:
         act("git-sync", ok=False, note=f"exit {result.code}: {gitsync.summary(result)}")
 
-    if files and committed():  # saved only once the files are really committed
-        commit = git.out("rev-parse", "--short", "HEAD")
-        report["saved"] = {"branch": branch, "files": files, "commit": commit}
+    record_saved_commit()
     return done()

@@ -1,8 +1,10 @@
 import json
+import os
+import shutil
 from datetime import datetime
 
 import pytest
-from conftest import FakeRunner, commit, git, remote_head
+from conftest import FakeRunner, commit, fake_token, git, remote_head
 from test_github import pr, repo_line, status_payload
 
 from syncghrepo import cli, dash, local, save
@@ -171,6 +173,51 @@ def test_read_only_permission_means_no_push(tmp_path, origin, clone, capsys):
     assert "not synced: no known push access; local work left as is" in capsys.readouterr().out
 
 
+def test_githubs_default_branch_is_protected_when_origin_head_is_stale(origin, clone, capsys):
+    """origin/HEAD is set at clone time and git fetch never moves it, so GitHub's
+    default branch must be protected too: work on it goes to a wip/ branch."""
+    point_origin_at_github(clone)
+    git(origin.seed, "push", "-q", "origin", "main:develop")
+    git(origin.bare, "symbolic-ref", "HEAD", "refs/heads/develop")  # default changed on GitHub
+    git(clone, "fetch", "-q")
+    git(clone, "switch", "-q", "develop")  # tracks origin/develop
+    commit(clone, "local.txt", "not pushed\n")
+    (clone / "a.txt").write_text("half-done\n")
+    develop, mine = remote_head(origin, "develop"), git(clone, "rev-parse", "HEAD")
+    payload = status_payload("benpshore/proj", default="develop")
+    replies = gh_replies() | {("api", "graphql"): lambda cmd: Result(0, payload)}
+
+    cli.main(["--json"], runner=FakeRunner(replies))
+
+    report = json.loads(capsys.readouterr().out)
+    (proj,) = next(r for r in report["repos"] if r["name"] == "benpshore/proj")["clones"]
+    assert git(clone, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") == "origin/main"
+    assert proj["default_branch"] == "develop"  # GitHub reports the current default
+    assert remote_head(origin, "develop") == develop  # nothing pushed to the default branch
+    assert git(clone, "rev-parse", "develop") == mine  # no auto-commit on it either
+    assert proj["branch"] == WIP and remote_head(origin, WIP) == git(clone, "rev-parse", "HEAD")
+    assert "branch.develop.sync" not in git(clone, "config", "--list")  # never opted in
+
+
+def test_credentials_in_remote_urls_never_reach_the_report(tmp_path, origin, clone, capsys):
+    git(clone, "remote", "set-url", "origin",
+        f"https://x-access-token:{fake_token()}@github.com/benpshore/proj.git")  # fmt: skip
+    plain = tmp_path / "code" / "plain"
+    git(tmp_path, "init", "-q", str(plain))
+    commit(plain, "x.txt", "x\n")
+    git(plain, "remote", "add", "origin", "https://alice:hunter2@git.example.invalid/a/p.git")
+
+    cli.main(["--dry-run", "--json"], runner=FakeRunner(gh_replies()))
+
+    out = capsys.readouterr().out
+    assert fake_token() not in out and "hunter2" not in out
+    repos = {r["name"]: r for r in json.loads(out)["repos"]}
+    assert repos["plain"]["url"] == "https://git.example.invalid/a/p.git"
+    assert repos["plain"]["clones"][0]["origin"] == "https://git.example.invalid/a/p.git"
+    proj = repos["benpshore/proj"]["clones"][0]["origin"]
+    assert proj == "https://github.com/benpshore/proj.git"
+
+
 def test_conflict_exits_1(tmp_path, origin, clone, capsys):
     point_origin_at_github(clone)
     git(clone, "switch", "-q", "-c", "feat")
@@ -184,6 +231,46 @@ def test_conflict_exits_1(tmp_path, origin, clone, capsys):
     assert code == 1
     assert "conflict needs a person: a.txt" in out
     assert "backup: refs/syncghrepo/backup/" in out
+
+
+def test_manual_rebase_during_git_sync_fetch_survives(origin, clone, tmp_path, monkeypatch, capsys):
+    point_origin_at_github(clone)
+    git(clone, "switch", "-qc", "other")
+    commit(clone, "a.txt", "other branch\n")
+    git(clone, "switch", "-qc", "feat", "main")
+    git(clone, "push", "-qu", "origin", "feat")
+    remote_before = origin.advance("remote.txt", "remote change\n", branch="feat")
+    local_before = commit(clone, "a.txt", "local branch\n")
+    git(clone, "fetch", "-q")
+
+    # The real git-sync has already performed its initial state checks when it
+    # fetches. Start an independent rebase at that exact point.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    wrapper = tools / "git"
+    monkeypatch.setenv("REAL_GIT", shutil.which("git"))
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = fetch ] && [ "$2" = origin ] && [ "$3" = feat ]; then\n'
+        '    (unset GIT_REFLOG_ACTION; "$REAL_GIT" rebase other) >/dev/null 2>&1 && exit 97\n'
+        "    test -d .git/rebase-merge || exit 98\n"
+        '    echo "manual resolution" >a.txt\n'
+        "fi\n"
+        'exec "$REAL_GIT" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    code = cli.main(["--json"], runner=FakeRunner(gh_replies()))
+    report = json.loads(capsys.readouterr().out)
+    proj = next(r for r in report["repos"] if r["name"] == "benpshore/proj")["clones"][0]
+
+    assert (clone / "a.txt").read_text() == "manual resolution\n"
+    assert (clone / ".git" / "rebase-merge").is_dir()
+    assert remote_head(origin, "feat") == remote_before
+    assert git(clone, "rev-parse", "feat") == local_before
+    assert proj["git_sync"]["code"] == 1
+    assert proj["status"] == "skipped" and proj["busy"] == "rebase"
+    assert code == 1
 
 
 def test_someone_elses_clone_only_shows_my_prs(tmp_path, origin, clone, capsys):

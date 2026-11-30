@@ -185,6 +185,44 @@ def unpushed_held_back(git: Git) -> list[dict] | None:
     return [{"path": rel, "reason": reason} for rel, reason in sorted(found.items())]
 
 
+def overwritten_ignored(git: Git, root: Path, target: str) -> tuple[list[str], str | None]:
+    """Ignored local files that moving HEAD to target (fast-forward or rebase) would
+    replace or delete without a word: git treats ignored files as expendable. That
+    happens where target adds a file at their path (or below it, if it is a file).
+    An ignored file identical to target's copy is not in the way. A command
+    failure is returned separately when the incoming paths cannot be verified."""
+    added = git("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", target)
+    if not added.ok:
+        return [], added.last_line()
+    in_the_way: set[str] = set()
+    for rel in filter(None, added.out.split("\0")):
+        parts = rel.split("/")
+        for n in range(1, len(parts) + 1):
+            here = root.joinpath(*parts[:n])
+            if not (here.is_symlink() or here.exists()):
+                break  # nothing on disk here: nothing to overwrite
+            last = n == len(parts)
+            if last or here.is_symlink() or not here.is_dir():
+                if not (last and same_content(git, here, f"{target}:{rel}")):
+                    in_the_way.add("/".join(parts[:n]))
+                break
+    if not in_the_way:
+        return [], None
+    literal = [f":(literal){rel}" for rel in sorted(in_the_way)]
+    listed = git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *literal)
+    if not listed.ok:
+        return [], listed.last_line()
+    return sorted(set(filter(None, listed.out.split("\0")))), None
+
+
+def same_content(git: Git, path: Path, blob: str) -> bool:
+    """Whether a regular file holds exactly the blob (as git would store it)."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    mine = git.out("hash-object", "--", str(path))
+    return bool(mine) and mine == git.out("rev-parse", "--verify", "--quiet", blob)
+
+
 def host_tag() -> str:
     """Short, branch-safe host name: Bens-MacBook-Pro.local -> bens-macbook-pro."""
     name = socket.gethostname().split(".")[0].lower()

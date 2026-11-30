@@ -49,13 +49,11 @@ it and reports what happened:
 1. **Secret check.** If any changed file has a secret-looking name (`.env`,
    `.envrc`, keys, `credentials*`, databases, ...), contains a secret-looking
    string (GitHub/AWS/Slack/OpenAI/Google tokens, private keys) or is over 50 MB,
-   the whole clone is skipped and the files are reported. Over 2,000 changed files
-   (a missing `.gitignore`?) is skipped too. Before a branch gets a new remote
-   branch (a local-only branch's first push, or a `wip/` branch that carries the
-   default branch's local commits), the files added or changed by its commits that
-   are on no remote yet (merge commits' own changes and file type changes
-   included) are checked the same way. Commits on a branch that is
-   already pushed are pushed by git-sync without this check.
+   the whole clone is skipped and the files are reported. The check runs again after
+   the fetch and right before git-sync commits, for files written meanwhile. Over
+   2,000 changed files (a missing `.gitignore`?) is skipped too. Files in local
+   commits that are on no remote yet get the same check before syncghrepo pushes
+   them, including merge resolutions and previously pushed branches with new local commits.
 2. **Never the default branch.** git-sync never runs on the default branch (as
    GitHub reports it, and as the clone's `origin/HEAD` says, which can be missing or
    stale) or on `main`/`master`. Uncommitted work found there moves to a new
@@ -64,7 +62,8 @@ it and reports what happened:
    its remote branch because the name was taken on GitHub meanwhile is renamed to
    the next free name first. The default branch itself is
    only fast-forwarded (`git merge --ff-only`, or `git fetch . origin/main:main`
-   when it is not checked out); local commits on it are reported, never pushed.
+   when it is not checked out); local commits on it are reported, never pushed to
+   it (with uncommitted work, they move to the `wip/` branch too).
 3. **Opt in.** Only for a branch with something to sync, and only if GitHub says
    you can push: `git config --bool branch.<b>.sync true` and
    `branch.<b>.syncNewFiles true` (so new, non-ignored files are committed;
@@ -80,7 +79,9 @@ it and reports what happened:
    `refs/syncghrepo/backup/<YYYYMMDDTHHMMSS>` (reused when a backup of the same
    tree exists). Then `git-sync` runs. It commits ("changes from <host> on
    <date>"), fetches, fast-forwards or rebases, and pushes. It never forces.
-6. **Conflicts.** git-sync leaves a conflicted rebase in progress. syncghrepo then
+6. **Conflicts.** git-sync leaves a conflicted rebase in progress. syncghrepo checks
+   its per-run marker in the HEAD reflog. A rebase it cannot identify stays in
+   progress for manual recovery. For a rebase it started, syncghrepo then
    resolves trivial conflicts:
    - *identical*: both sides made the same change;
    - *whitespace*: the sides differ only in trailing whitespace, line endings or
@@ -89,7 +90,9 @@ it and reports what happened:
      --workspace`, `npm install --package-lock-only --ignore-scripts`, `pnpm install
      --lockfile-only --ignore-scripts`, `bundle lock`); `go.sum` takes the union.
 
-   If they are all trivial, it reruns git-sync to push. Otherwise it runs
+   If they are all trivial, it reruns git-sync to push, after the same secret check
+   (files may have appeared meanwhile; a hit leaves the rebased branch unpushed and
+   holds the clone back). Otherwise it runs
    `git rebase --abort`: the branch is back exactly as it was (with git-sync's WIP
    commit), the backup ref is kept, and the conflict is reported.
 7. **Forks** get `gh repo sync owner/name` first (fast-forward only).
@@ -182,7 +185,10 @@ prints the `gh dash` command to run; syncghrepo never launches it.
 
 Clones in the middle of a merge or rebase, with a detached HEAD, or with no
 commits yet, are left alone and reported. Linked worktrees are listed but not
-synced. Nothing is ever reset, cleaned, force-pushed or discarded.
+synced. Nothing is ever reset, cleaned, force-pushed or discarded. git treats
+ignored files as expendable, so a fast-forward or rebase that would replace an
+ignored local file or folder (the upstream now tracks a file at or under that
+path) is not done and is reported (`not_pushed`), unless the file is identical.
 
 git-sync is found via `$SYNCGHREPO_GIT_SYNC`, `PATH`, then
 `~/.local/bin/git-sync`. Without it, clones with work are reported, not synced,
@@ -294,9 +300,9 @@ Every item has exactly these keys; absent values are `null` (`flags` is `[]`).
 | `conflict` | `path:branch` | pull aborted on conflicts that need a person; `detail` lists files and the backup ref |
 | `error` | `path:branch` | a step failed (see the clone's `actions`) |
 | `skipped` | `path:branch` | clone left alone: merge/rebase in progress, detached HEAD or no commits |
-| `held_back` | `path:file` | secret-looking or oversized file, untracked nested repo or moved submodule; the whole clone was skipped |
+| `held_back` | `path:file` | secret-looking or oversized file in the worktree or unpublished commits, untracked nested repo or moved submodule; the whole clone was skipped |
 | `save_skipped` | `path:branch` | over 2,000 changed files (a missing `.gitignore`?); the whole clone was skipped; `detail` says how many |
-| `not_pushed` | `path:branch` | work not synced or pushed: commits on the default branch, a diverged default branch, deleted upstream, no push access, or a branch git-sync cannot handle |
+| `not_pushed` | `path:branch` | work not synced or pushed: commits on the default branch, a diverged default branch, deleted upstream, no push access, an update that would overwrite ignored local files, or a branch git-sync cannot handle |
 | `unpushed_branch` | `path:branch` | another local branch with commits on no remote |
 | `gone_branch` | `path:branch` | local branch whose upstream was deleted (merged?) |
 | `stale_branch` | `path:branch` | no commits for 30 days |
@@ -320,7 +326,8 @@ succeeded), `new_clones` (cloned, or would be with `--dry-run`), `clones_skipped
 
 ### `repos[]`
 
-- `name`, `url`; `github` (bool); `fork`, `archived` (bool or null);
+- `name`, `url` (for a clone not on GitHub, its `origin` without credentials);
+  `github` (bool); `fork`, `archived` (bool or null);
   `default_branch`; `sources`: how it was found, from `owner`, `org`,
   `collaborator`, `contributed` (you opened PRs there), `local` (only cloned).
 - `attention` ([string]): the human summary lines.
@@ -348,11 +355,12 @@ succeeded), `new_clones` (cloned, or would be with `--dry-run`), `clones_skipped
 
 ### `clones[]`
 
-- `path`, `origin` (URL), `branch` (null if detached), `upstream`, `upstream_gone`,
-  `default_branch`, `head` (short SHA), `changes` (tracked files changed),
-  `untracked`, `busy` (`merge`, `rebase`, ... or null), `ahead`, `behind`,
-  `unpushed` (commits on HEAD on no remote), `fork`, `can_push`. All describe the
-  clone after the run.
+- `path`, `origin` (URL without credentials: `https://user:token@host/...` is shown
+  as `https://host/...`; `ssh://` keeps a bare user name), `branch` (null if
+  detached), `upstream`, `upstream_gone`, `default_branch`, `head` (short SHA),
+  `changes` (tracked files changed), `untracked`, `busy` (`merge`, `rebase`, ... or
+  null), `ahead`, `behind`, `unpushed` (commits on HEAD on no remote), `fork`,
+  `can_push`. All describe the clone after the run.
 - `status`: `up-to-date`, `updated`, `would-update` (`--dry-run`), `held-back`,
   `conflict`, `error` or `skipped`; `note` explains it.
 - `actions`: each `cmd`, `ok` (true/false; null with `--dry-run` or when skipped) and
