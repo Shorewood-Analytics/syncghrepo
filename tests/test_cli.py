@@ -122,6 +122,32 @@ def test_one_command_saves_syncs_refreshes_dash_and_reports(tmp_path, origin, cl
     assert text.endswith("defaults:\n  view: prs\n")
 
 
+def test_failed_fetch_leaves_local_and_remote_branches_untouched_until_retry(origin, clone, capsys):
+    point_origin_at_github(clone)
+    # The local bare repo still accepts pushes when its read transport fails.
+    git(clone, "config", "remote.origin.uploadpack", "false")
+    head = git(clone, "rev-parse", "HEAD")
+    (clone / "a.txt").write_text("pending edit\n")
+
+    code = cli.main(["--json"], runner=FakeRunner(gh_replies()))
+    repo = next(r for r in json.loads(capsys.readouterr().out)["repos"] if r["clones"])
+    result = repo["clones"][0]
+
+    assert code == 2 and result["status"] == "error"
+    assert remote_head(origin, WIP) is None
+    assert git(clone, "branch", "--show-current") == "main"
+    assert git(clone, "rev-parse", "HEAD") == head
+    assert git(clone, "status", "--porcelain") == "M a.txt"
+    assert [a["cmd"] for a in result["actions"]] == ["git fetch --prune"]
+
+    git(clone, "config", "--unset", "remote.origin.uploadpack")
+    assert cli.main(["--json"], runner=FakeRunner(gh_replies())) == 1  # fixture CI fails
+    repo = next(r for r in json.loads(capsys.readouterr().out)["repos"] if r["clones"])
+    assert repo["clones"][0]["status"] == "updated"
+    assert git(origin.bare, "show", f"{WIP}:a.txt") == "pending edit"
+    assert remote_head(origin, "main") == head
+
+
 def test_gh_dash_config_is_refreshed_every_run(tmp_path, origin, clone, capsys):
     point_origin_at_github(clone)
     config = dash.config_dir() / "config.yml"

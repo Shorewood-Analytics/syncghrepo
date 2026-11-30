@@ -171,7 +171,10 @@ def process(
 
         # 3. Fetch. Without fetch, a dry run uses remote-tracking refs as of the last fetch.
         if not dry_run or fetch:
-            act("git fetch --prune", git("fetch", "--quiet", "--prune"))
+            fetched = git("fetch", "--quiet", "--prune")
+            act("git fetch --prune", fetched)
+            if not fetched.ok:
+                return done()
             info = inspect()
         listed = save.changed_paths(git)
     except save.StatusFailed as err:
