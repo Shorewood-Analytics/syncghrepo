@@ -1,0 +1,26 @@
+name: Set up uv
+description: >-
+  Install an exact uv release with pipx. Replaces astral-sh/setup-uv, which the
+  Shorewood-Analytics org blocks (only GitHub-created and org-owned actions run).
+inputs:
+  version:
+    description: Exact uv version to install (X.Y.Z).
+    required: false
+    default: "0.13.7"
+runs:
+  using: composite
+  steps:
+    - name: Install pinned uv
+      shell: bash
+      env:
+        UV_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        pipx install --force "uv==$UV_VERSION"
+        bin="$(pipx environment --value PIPX_BIN_DIR)"
+        got="$("$bin/uv" --version | awk '{print $2}')"
+        if [ "$got" != "$UV_VERSION" ]; then
+          echo "::error::expected uv $UV_VERSION, got '$got'"
+          exit 1
+        fi
+        echo "$bin" >> "$GITHUB_PATH"
